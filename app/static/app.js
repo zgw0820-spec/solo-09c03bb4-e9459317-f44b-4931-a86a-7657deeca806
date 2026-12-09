@@ -1,4 +1,4 @@
-/* Android sparse v1.0 分卷返修工具 —— 前端交互（原生 JS，无外部依赖） */
+/* Android sparse v1.0 · GPT 扇区规格核验 —— 前端（原生 JS，无外部依赖） */
 (function () {
   "use strict";
 
@@ -11,9 +11,6 @@
     selectedName: $("selectedName"),
     selectedSize: $("selectedSize"),
     clearFile: $("clearFile"),
-    limitInput: $("limitInput"),
-    limitHint: $("limitHint"),
-    presetRow: $("presetRow"),
     analyzeBtn: $("analyzeBtn"),
     analyzeSpinner: $("analyzeSpinner"),
     trySampleBtn: $("trySampleBtn"),
@@ -22,10 +19,18 @@
     errorMessage: $("errorMessage"),
     errorDetail: $("errorDetail"),
     resultCard: $("resultCard"),
+    verdictBanner: $("verdictBanner"),
+    verdictIcon: $("verdictIcon"),
+    verdictTitle: $("verdictTitle"),
+    verdictSub: $("verdictSub"),
+    verdictText: $("verdictText"),
     summaryGrid: $("summaryGrid"),
-    volumeCount: $("volumeCount"),
-    volumeTbody: $("volumeTbody"),
-    downloadAllBtn: $("downloadAllBtn"),
+    sectorGrid: $("sectorGrid"),
+    partitionSection: $("partitionSection"),
+    partitionCount: $("partitionCount"),
+    partitionTbody: $("partitionTbody"),
+    downloadSourceBtn: $("downloadSourceBtn"),
+    deleteBatchBtn: $("deleteBatchBtn"),
     newBatchBtn: $("newBatchBtn"),
     storageNote: $("storageNote"),
     toast: $("toast"),
@@ -49,6 +54,10 @@
     return u === 0 ? `${v} B` : `${v.toFixed(2)} ${units[u]}`;
   }
 
+  function num(n) {
+    return n == null ? "-" : Number(n).toLocaleString("zh-CN");
+  }
+
   function escapeHtml(s) {
     return String(s == null ? "" : s)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -60,11 +69,11 @@
     els.toast.classList.toggle("toast-err", !!isErr);
     els.toast.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { els.toast.hidden = true; }, 3200);
+    toastTimer = setTimeout(() => { els.toast.hidden = true; }, 3400);
   }
 
   function showError(title, message, detail) {
-    els.errorTitle.textContent = title || "分卷失败";
+    els.errorTitle.textContent = title || "核验失败";
     els.errorMessage.textContent = message || "未知错误";
     if (detail && (typeof detail === "object" ? Object.keys(detail).length : String(detail))) {
       els.errorDetail.hidden = false;
@@ -75,6 +84,7 @@
       els.errorDetail.textContent = "";
     }
     els.errorBox.hidden = false;
+    els.resultCard.hidden = true;
     els.errorBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
@@ -84,38 +94,11 @@
   }
 
   function setAnalyzing(on) {
-    els.analyzeBtn.disabled = on || !selectedFile || !readLimit();
+    els.analyzeBtn.disabled = on || !selectedFile;
     els.analyzeSpinner.hidden = !on;
-    els.analyzeBtn.querySelector(".btn-label").textContent = on ? "正在校验与分卷…" : "上传并分卷";
+    els.analyzeBtn.querySelector(".btn-label").textContent =
+      on ? "正在核验…" : "上传并核验扇区规格";
     els.trySampleBtn.disabled = on;
-  }
-
-  function readLimit() {
-    const raw = els.limitInput.value.trim();
-    if (!raw) return null;
-    const m = raw.match(/^(\d+)\s*(?:([KkMmGg])(?:[Ii]?[Bb])?|([Bb]))?$/);
-    if (!m) return null;
-    const num = parseInt(m[1], 10);
-    const unit = (m[2] || m[3] || "").toUpperCase();
-    const mult = { "": 1, B: 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3 }[unit] || 1;
-    return num * mult > 0 ? num * mult : null;
-  }
-
-  function updateLimitHint() {
-    const v = readLimit();
-    if (!els.limitInput.value.trim()) {
-      els.limitHint.textContent = "输入纯字节数；也支持 64K / 1M 这类写法（接口兼容）。";
-    } else if (v == null) {
-      els.limitHint.textContent = "上限格式不正确，请输入正整数字节数，或如 64K、1M。";
-      els.limitHint.style.color = "var(--err)";
-    } else {
-      els.limitHint.textContent = `即 ${v.toLocaleString("zh-CN")} 字节 ≈ ${humanBytes(v)}。`;
-      els.limitHint.style.color = "var(--text-mute)";
-    }
-    document.querySelectorAll(".chip").forEach((c) => {
-      c.classList.toggle("active", Number(c.dataset.limit) === v);
-    });
-    setAnalyzing(false);
   }
 
   // ---------- 文件选择 ----------
@@ -124,7 +107,8 @@
     if (file) {
       els.selectedFile.hidden = false;
       els.selectedName.textContent = file.name;
-      els.selectedSize.textContent = `${humanBytes(file.size)}（${file.size.toLocaleString("zh-CN")} 字节）`;
+      els.selectedSize.textContent =
+        `${humanBytes(file.size)}（${file.size.toLocaleString("zh-CN")} 字节）`;
     } else {
       els.selectedFile.hidden = true;
       els.fileInput.value = "";
@@ -147,7 +131,6 @@
     e.stopPropagation();
     setFile(null);
   });
-
   ["dragenter", "dragover"].forEach((ev) =>
     els.dropzone.addEventListener(ev, (e) => {
       e.preventDefault();
@@ -163,51 +146,55 @@
     if (f) setFile(f);
   });
 
-  els.limitInput.addEventListener("input", updateLimitHint);
-  els.presetRow.addEventListener("click", (e) => {
-    const chip = e.target.closest(".chip");
-    if (!chip) return;
-    els.limitInput.value = chip.dataset.limit;
-    updateLimitHint();
-    els.limitInput.focus();
-  });
+  // ---------- 上传核验 ----------
+  const ERROR_TITLES = {
+    truncated_header: "外层包已截断",
+    truncated_chunk_header: "外层包已截断",
+    truncated_chunk: "外层包已截断",
+    bad_magic: "不是 Android sparse 包",
+    unsupported_version: "不支持的 sparse 版本",
+    crc_mismatch: "外层包 CRC32 校验失败",
+    checksum_missing: "外层包缺少 CRC32",
+    trailing_bytes: "外层包结构异常",
+    bad_chunk_size: "外层包结构异常",
+    bad_chunk: "外层包结构异常",
+    block_overflow: "外层包结构异常",
+    block_count_mismatch: "外层包结构异常",
+    unsupported_chunk_type: "不支持的块类型",
+    upload_too_large: "上传包过大",
+    image_too_large: "逻辑镜像过大",
+    empty_file: "上传文件为空",
+    missing_file: "缺少上传文件",
+  };
 
-  // ---------- 上传分卷 ----------
-  async function analyze(file, limit) {
+  async function analyze(file) {
     clearError();
     setAnalyzing(true);
     try {
       const fd = new FormData();
       fd.append("file", file, file.name || "upload.sparse");
-      fd.append("limit", String(limit));
       const res = await fetch("/api/batches", { method: "POST", body: fd });
       let data = null;
       try { data = await res.json(); } catch (_) { /* 非 JSON */ }
-      if (!res.ok || !data || !data.batch_id) {
+      if (!res.ok || !data || !data.sector_checks) {
         const err = data && data.error ? data.error : {
           code: `http_${res.status}`,
           message: `服务返回 ${res.status}，且无法解析错误信息。`,
         };
-        const titleMap = {
-          crc_mismatch: "CRC32 校验失败",
-          bad_magic: "不是有效的 sparse 包",
-          unsupported_chunk_type: "包含不支持的块类型",
-          limit_too_small: "上限过小，无法分卷",
-          truncated_header: "包已截断/损坏",
-          truncated_chunk: "包已截断/损坏",
-        };
-        showError(titleMap[err.code] || "无法完成分卷", err.message, err.detail);
-        els.resultCard.hidden = true;
+        showError(ERROR_TITLES[err.code] || "无法完成核验", err.message, err.detail);
         currentBatch = null;
         return false;
       }
       currentBatch = data;
       renderResult(data);
-      toast(`分卷完成：共 ${data.volume_count} 卷，全部 ≤ ${humanBytes(data.limit_bytes)}`);
+      const v = data.verdict;
+      if (v === "recommend") toast(`核验完成：推荐 ${data.recommended_sector_size} B 扇区`);
+      else if (v === "ambiguous") toast("核验完成：两种规格均有效，存在歧义", true);
+      else toast("核验完成：未能给出扇区规格结论", true);
       return true;
     } catch (netErr) {
-      showError("网络或服务异常", `无法连接分卷服务：${netErr.message}。请确认应用已通过 Docker Compose 启动。`);
-      els.resultCard.hidden = true;
+      showError("网络或服务异常",
+        `无法连接核验服务：${netErr.message}。请确认应用已通过 Docker Compose 启动。`);
       currentBatch = null;
       return false;
     } finally {
@@ -216,28 +203,21 @@
   }
 
   els.analyzeBtn.addEventListener("click", async () => {
-    if (!selectedFile) { toast("请先选择 sparse 更新包", true); return; }
-    const limit = readLimit();
-    if (!limit) { toast("请填写正确的单卷字节上限", true); els.limitInput.focus(); return; }
-    await analyze(selectedFile, limit);
+    if (!selectedFile) { toast("请先选择 sparse 烧录包", true); return; }
+    await analyze(selectedFile);
   });
 
-  // ---------- 样包试分卷 ----------
   els.trySampleBtn.addEventListener("click", async () => {
     els.trySampleBtn.disabled = true;
     try {
       const res = await fetch("/api/sample", { cache: "no-store" });
       if (!res.ok) throw new Error(`样包下载失败（HTTP ${res.status}）`);
       const blob = await res.blob();
-      const sample = new File([blob], "sample-android-sparse-v1.sparse",
+      const sample = new File([blob], "sample-gpt-4k-sparse-v1.sparse",
         { type: "application/octet-stream" });
-      els.limitInput.value = String(5000);
-      updateLimitHint();
       setFile(sample);
-      const ok = await analyze(sample, 5000);
-      if (ok) {
-        els.resultCard.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
+      const ok = await analyze(sample);
+      if (ok) els.resultCard.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) {
       showError("样包加载失败", e.message);
     } finally {
@@ -245,7 +225,13 @@
     }
   });
 
-  // ---------- 结果渲染 ----------
+  // ---------- 渲染 ----------
+  const STATUS_STYLE = {
+    valid: { cls: "valid", icon: "✓", text: "有效" },
+    invalid: { cls: "invalid", icon: "✕", text: "无效" },
+    unverifiable: { cls: "unverifiable", icon: "?", text: "无法核实" },
+  };
+
   function summaryItem(k, v, opts) {
     return `<div class="summary-item">
       <div class="k">${escapeHtml(k)}</div>
@@ -253,126 +239,150 @@
     </div>`;
   }
 
-  function renderResult(b) {
-    const s = b.sparse;
-    const crcText = escapeHtml(s.image_checksum);
+  function renderVerdict(b) {
+    const map = {
+      recommend: { cls: "valid", icon: "✓", title: "已推荐扇区规格" },
+      ambiguous: { cls: "unverifiable", icon: "⚠", title: "存在歧义" },
+      undetermined: { cls: "unverifiable", icon: "?", title: "无法给出规格结论" },
+      neither: { cls: "invalid", icon: "✕", title: "两种规格均无效" },
+    };
+    const m = map[b.verdict] || map.undetermined;
+    els.verdictBanner.className = "verdict-banner state-" + m.cls;
+    els.verdictIcon.textContent = m.icon;
+    els.verdictTitle.textContent = m.title;
+    els.verdictSub.textContent = b.recommendation_text || b.message || "";
+    els.verdictText.textContent = (b.verdict === "recommend" && b.recommendation)
+      ? `推荐扇区规格：${b.recommended_sector_size} B（${b.recommendation.label}）。下方分区名与字节范围按该规格读取。`
+      : "两种规格分别给出可核实程度；只有一种有效、另一种确认无效时才推荐。";
+  }
+
+  function renderSummary(b) {
+    const o = b.outer;
+    const cs = o.chunk_type_counts || {};
+    const typeTags = Object.keys(cs).map(
+      (t) => `<span class="tag tag-${t}">${t}×${cs[t]}</span>`).join("");
+    const checksumBadge = o.checksum_status === "valid"
+      ? `<span class="crc-ok">✓ ${escapeHtml(o.image_checksum)}</span>
+         <br><span class="small-mono">${escapeHtml(o.checksum_scheme || "")}</span>`
+      : `<span class="crc-warn">未携带校验值</span>`;
     els.summaryGrid.innerHTML = [
-      summaryItem("原包文件", `${escapeHtml(b.source_name)}<br><span style="font-size:12px;color:var(--text-mute);font-family:var(--mono)">${b.source_size.toLocaleString()} B · ${escapeHtml(b.sha256.slice(0, 12))}…</span>`, { text: true }),
-      summaryItem("版本 / 块大小", `${escapeHtml(s.version)} · ${s.block_size.toLocaleString()} B`, { text: true }),
-      summaryItem("逻辑长度（与每卷一致）", `${s.logical_size.toLocaleString()} B<br><span style="font-size:12px;color:var(--text-mute)">${escapeHtml(s.logical_size_human)} · ${s.total_blocks} 块</span>`),
-      summaryItem("原始块数", `${s.total_chunks}`, { text: true }),
-      summaryItem("头部 CRC32", `<span class="crc-ok">✓ ${crcText}</span><br><span style="font-size:11px;color:var(--text-mute);font-family:var(--mono)">${escapeHtml(s.crc32_scheme)}</span>`),
-      summaryItem("单卷上限", `${b.limit_bytes.toLocaleString()} B<br><span style="font-size:12px;color:var(--text-mute)">${escapeHtml(b.limit_human)}</span>`),
-      summaryItem("分出卷数", `${b.volume_count} 卷`, { text: true }),
-      summaryItem("本批额外落盘", `<span class="crc-ok">0 B</span><br><span style="font-size:11px;color:var(--text-mute)">仅保存上传包 ${b.source_size.toLocaleString()} B</span>`),
+      summaryItem("原包文件",
+        `${escapeHtml(b.source_name)}<br><span class="small-mono">${num(b.source_size)} B · ${escapeHtml(b.source_sha256.slice(0, 12))}…</span>`,
+        { text: true }),
+      summaryItem("sparse 版本 / 块大小",
+        `${escapeHtml(o.version)} · ${num(o.block_size)} B`, { text: true }),
+      summaryItem("逻辑镜像长度",
+        `${num(o.logical_size)} B<br><span class="small-mono">${escapeHtml(o.logical_size_human)} · ${num(o.total_blocks)} 块</span>`),
+      summaryItem("sparse 块数", num(o.total_chunks), { text: true }),
+      summaryItem("外层头部 CRC32", checksumBadge),
+      summaryItem("块类型", typeTags || "-", { text: true }),
+      summaryItem("结论", escapeHtml(b.recommended_sector_size
+        ? `推荐 ${b.recommended_sector_size} B` : "未给出"), { text: true }),
+      summaryItem("本批额外落盘",
+        `<span class="crc-ok">0 B</span><br><span class="small-mono">仅保存上传包 ${num(b.source_size)} B</span>`),
     ].join("");
+  }
 
-    els.volumeCount.textContent = String(b.volume_count);
-
-    els.volumeTbody.innerHTML = b.volumes.map((v) => {
-      const pct = Math.min(100, (v.size / b.limit_bytes) * 100);
-      const over90 = pct >= 90;
-      const typeCounts = v.type_counts || {};
-      const tags = ["RAW", "FILL", "DONT_CARE"]
-        .filter((t) => typeCounts[t])
-        .map((t) => `<span class="tag tag-${t}">${t}×${typeCounts[t]}</span>`)
-        .join("");
-      const gapText = [];
-      if (v.lead_gap_blocks > 0) gapText.push(`首补齐 ${v.lead_gap_blocks} 块`);
-      if (v.trail_gap_blocks > 0) gapText.push(`尾补齐 ${v.trail_gap_blocks} 块`);
-      const rangeSub = gapText.length
-        ? `<span class="range-sub">${gapText.join(" · ")}（DONT_CARE 跳过）</span>`
-        : `<span class="range-sub">覆盖至原包完整逻辑地址</span>`;
-      const safeName = encodeURIComponent(v.filename);
-      return `<tr data-idx="${v.index}">
-        <td class="col-idx"><span class="vol-index">${String(v.index + 1).padStart(2, "0")}</span></td>
-        <td class="col-name"><div class="vol-filename" title="${escapeHtml(v.filename)}">${escapeHtml(v.filename)}</div></td>
-        <td class="col-size"><span class="vol-size">${v.size.toLocaleString("zh-CN")} B</span><span class="human">${escapeHtml(v.size_human)}</span></td>
-        <td class="col-bar">
-          <div class="bar-track"><div class="bar-fill ${over90 ? "warn" : ""}" style="width:${pct.toFixed(2)}%"></div></div>
-          <div class="bar-label">${pct.toFixed(1)}% / 上限</div>
-        </td>
-        <td class="col-range">
-          <span class="range-text">块 [${v.assigned_block_start}, ${v.assigned_block_end})</span>
-          ${rangeSub}
-        </td>
-        <td class="col-chunks">
-          <div style="font-family:var(--mono);font-weight:700">${v.emitted_chunk_count}</div>
-          <div class="chunk-tags">${tags}</div>
-        </td>
-        <td class="col-actions">
-          <div class="row-actions">
-            <a class="btn btn-primary btn-sm" href="${v.download_url}" download="${escapeHtml(v.filename)}"
-               data-name="${escapeHtml(v.filename)}">下载</a>
-            <button type="button" class="btn btn-secondary btn-sm re-download"
-                    data-url="${v.download_url}?t=${Date.now()}" data-name="${escapeHtml(v.filename)}"
-                    data-idx="${v.index}">重新下载</button>
-          </div>
-        </td>
-      </tr>`;
+  function renderSectorChecks(b) {
+    els.sectorGrid.innerHTML = b.sector_checks.map((c) => {
+      const st = STATUS_STYLE[c.status] || STATUS_STYLE.unverifiable;
+      const h = c.header;
+      const t = c.table;
+      const headerRows = h ? [
+        ["头部偏移", `${num(c.header_offset)} B（LBA 1）`],
+        ["签名", `EFI PART`],
+        ["头部长度", `${num(h.header_size)} B`],
+        ["current_lba", num(h.current_lba)],
+        ["备份头 LBA", num(h.backup_lba)],
+        ["磁盘 GUID", escapeHtml(h.disk_guid)],
+        ["头部 CRC32", `${escapeHtml(h.header_crc32)}${h.computed_header_crc32 ? ` → 计算 ${escapeHtml(h.computed_header_crc32)}` : ""}`],
+      ] : [];
+      const tableRows = t ? [
+        ["分区项表 LBA", num(t.partition_entry_lba)],
+        ["分区项数 / 项大小", `${num(t.num_partition_entries)} × ${num(t.partition_entry_size)} B`],
+        ["表字节范围", `[${num(t.byte_offset)}, ${num(t.byte_offset + t.byte_length)})`],
+        ["表 CRC32", `${escapeHtml(h.partition_entry_array_crc32)}${t.computed_crc32 ? ` → 计算 ${escapeHtml(t.computed_crc32)}` : ""}`],
+      ] : [];
+      const star = (!h && !t) ? "" : "";
+      return `<div class="sector-card state-${st.cls}">
+        <div class="sector-card-head">
+          <div class="sector-size">${escapeHtml(c.label)}</div>
+          <span class="status-pill pill-${st.cls}">${st.icon} ${st.text}</span>
+        </div>
+        <p class="sector-reason">${escapeHtml(c.reason)}</p>
+        ${headerRows.length || tableRows.length ? `<div class="kv">
+          ${headerRows.concat(tableRows).map(([k, v]) =>
+            `<div class="kv-row"><span class="kv-k">${escapeHtml(k)}</span><span class="kv-v">${v}</span></div>`).join("")}
+        </div>` : ""}
+        ${c.flags && c.flags.length ? `<div class="flag-row">${c.flags.map((f) =>
+          `<span class="flag flag-${f.status}">${escapeHtml(f.name)}: ${escapeHtml(f.status === "pass" ? "通过" : f.status === "fail" ? "不通过" : "无法核实")}</span>`).join("")}</div>` : ""}
+        ${c.missing_ranges && c.missing_ranges.length
+          ? `<div class="missing-note">DONT_CARE 缺失区间：${c.missing_ranges.slice(0, 4).map((r) =>
+              `[${num(r[0])}, ${num(r[1])})`).join("、")}${c.missing_ranges.length > 4 ? " …" : ""}</div>` : ""}
+      </div>`;
     }).join("");
+  }
 
-    els.downloadAllBtn.href = `/api/batches/${b.batch_id}/zip`;
-    els.downloadAllBtn.setAttribute("download",
-      `${(b.source_name || "sparse").replace(/\.[^.]+$/, "")}-volumes.zip`);
+  function renderPartitions(b) {
+    const list = b.partitions || [];
+    const recommended = b.verdict === "recommend" && b.recommendation;
+    if (!recommended || list.length === 0) {
+      els.partitionSection.hidden = true;
+      return;
+    }
+    els.partitionSection.hidden = false;
+    els.partitionCount.textContent = String(list.length);
+    els.partitionTbody.innerHTML = list.map((p) => `
+      <tr>
+        <td class="col-idx"><span class="vol-index">${String(p.index + 1).padStart(2, "0")}</span></td>
+        <td class="col-name"><span class="p-name">${escapeHtml(p.name)}</span>
+          ${p.named ? "" : '<span class="p-unnamed">未命名</span>'}</td>
+        <td class="small-mono">${num(p.first_lba)}–${num(p.last_lba)}</td>
+        <td class="small-mono">[${num(p.start_byte)}, ${num(p.end_byte)})</td>
+        <td class="small-mono">${num(p.size_bytes)} B<span class="human">${escapeHtml(p.size_bytes_human)}</span></td>
+      </tr>`).join("");
 
+    const s = b.recommendation;
     els.storageNote.innerHTML =
-      `每卷均为合法 sparse v1.0 文件：magic/版本/块大小与原包一致，<code>total_blocks=${s.total_blocks}</code>` +
-      `（逻辑长度 ${s.logical_size.toLocaleString()} B）。本批服务端仅落盘上传包本身 ` +
-      `<code>${b.source_name}</code>（${b.source_size.toLocaleString()} B），卷文件按需渲染、` +
-      `额外落盘合计 <strong>0 B</strong>，受同一上限 ${b.limit_bytes.toLocaleString()} B 约束：` +
-      `<span class="crc-ok">满足</span>。`;
+      `以上分区按 <strong>${s.sector_size} B</strong> 扇区规格从分区项表读取：` +
+      `名称、LBA 范围与字节范围均来自实际 GPT 字节。` +
+      (list.length === 0 ? "（分区项表未声明任何非空分区。）" : "") +
+      ` 本批服务端仅保存上传包本身（${num(b.source_size)} B），核验期间不展开逻辑镜像、` +
+      `不写临时文件，额外落盘合计 <strong>0 B</strong>。`;
+    els.downloadSourceBtn.href = `/api/batches/${b.batch_id}/download/source`;
+    els.downloadSourceBtn.setAttribute("download", b.source_name || "source.sparse");
+  }
 
+  function renderResult(b) {
+    renderVerdict(b);
+    renderSummary(b);
+    renderSectorChecks(b);
+    renderPartitions(b);
     els.resultCard.hidden = false;
   }
 
-  // 重新下载：JS 拉取同一卷并保存，保证拿到的是服务端当前渲染的完整字节
-  els.volumeTbody.addEventListener("click", async (e) => {
-    const btn = e.target.closest(".re-download");
-    if (!btn || !currentBatch) return;
-    const url = btn.dataset.url.replace(/[?&]t=\d+$/, "");
-    const name = btn.dataset.name;
-    const oldText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "补发中…";
+  // ---------- 清理 / 新包 ----------
+  els.deleteBatchBtn.addEventListener("click", async () => {
+    if (!currentBatch) return;
+    els.deleteBatchBtn.disabled = true;
     try {
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) {
-        let msg = `HTTP ${res.status}`;
-        try { const j = await res.json(); if (j && j.error) msg = j.error.message; } catch (_) {}
-        throw new Error(msg);
-      }
-      const blob = await res.blob();
-      const crc = res.headers.get("X-Volume-Crc32") || "";
-      const objUrl = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = objUrl;
-      a.download = name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
-      toast(`第 ${Number(btn.dataset.idx) + 1} 卷已重新下载：${humanBytes(blob.size)}${crc ? `，卷 CRC32 ${crc}` : ""}`);
-    } catch (err) {
-      toast(`重新下载失败：${err.message}`, true);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = oldText;
+      const res = await fetch(`/api/batches/${currentBatch.batch_id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      toast("本批上传包已删除，服务端不再保留该文件");
+      els.deleteBatchBtn.disabled = true;
+      els.deleteBatchBtn.textContent = "已清理";
+    } catch (e) {
+      toast(`清理失败：${e.message}`, true);
+      els.deleteBatchBtn.disabled = false;
     }
-  });
-
-  // 普通“下载”链接点击后给一个轻提示（浏览器自身处理保存）
-  els.volumeTbody.addEventListener("click", (e) => {
-    const a = e.target.closest("a.btn-primary");
-    if (a) toast(`开始下载 ${a.dataset.name || "卷文件"}`);
   });
 
   els.newBatchBtn.addEventListener("click", () => {
     els.resultCard.hidden = true;
     currentBatch = null;
+    els.deleteBatchBtn.textContent = "清理本批文件";
+    els.deleteBatchBtn.disabled = false;
     setFile(null);
-    els.limitInput.value = "";
-    updateLimitHint();
     els.uploadCard.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 
@@ -385,7 +395,8 @@
       els.healthBadge.textContent = `服务在线 · 批次 ${j.batch_count}`;
       els.healthBadge.classList.remove("badge-err");
       els.healthBadge.classList.add("badge-ok");
-      els.footerMeta.textContent = `API /api/health · 允许块类型 ${j.block_types.join("/")}`;
+      els.footerMeta.textContent =
+        `API /api/health · 扇区规格 ${j.sector_sizes.join(" / ")} B`;
     } catch (_) {
       els.healthBadge.textContent = "服务未连接";
       els.healthBadge.classList.remove("badge-ok");
@@ -394,7 +405,7 @@
     }
   }
 
-  updateLimitHint();
+  setAnalyzing(false);
   checkHealth();
   setInterval(checkHealth, 15000);
 })();

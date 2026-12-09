@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Android sparse v1.0 分卷返修工具</title>
+  <title>Android sparse v1.0 · GPT 扇区规格核验</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -12,34 +12,38 @@
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M4 7h16M4 12h16M4 17h10"/>
-            <rect x="17" y="14" width="4" height="6" rx="1"/>
+            <rect x="3" y="4" width="18" height="6" rx="1.5"/>
+            <rect x="3" y="14" width="18" height="6" rx="1.5"/>
+            <path d="M7 7h.01M7 17h.01"/>
           </svg>
         </div>
         <div>
-          <h1>Android sparse v1.0 分卷返修工具</h1>
-          <p class="subtitle">带头部 CRC32 的更新包 · RAW / FILL / DONT_CARE · 按烧录器单卷上限切分，逐卷下载与补发</p>
+          <h1>Android sparse v1.0 · GPT 扇区规格核验</h1>
+          <p class="subtitle">同一份整盘 sparse 包，分别按 512 B 与 4 KiB 扇区核验主 GPT 头部、分区项表与 CRC32，给出规格结论</p>
         </div>
       </div>
       <div class="header-badges">
         <span class="badge">sparse magic 0xED26FF3A</span>
-        <span class="badge">地址保持 · DONT_CARE 补齐</span>
+        <span class="badge">GPT CRC32 · zlib/IEEE</span>
         <span class="badge badge-ok" id="healthBadge">服务检测中…</span>
       </div>
     </div>
   </header>
 
   <main class="container">
-    <!-- 第一步：上传与上限 -->
+    <!-- 第一步：上传 -->
     <section class="card" id="uploadCard">
       <div class="card-head">
-        <h2><span class="step-no">1</span>上传更新包并填写单卷字节上限</h2>
-        <p class="card-desc">服务端会先完整解析、校验头部 CRC32，再规划分卷；任何一项不通过都会整批拒绝且不提供下载。</p>
+        <h2><span class="step-no">1</span>上传整盘 sparse 烧录包</h2>
+        <p class="card-desc">
+          服务端先校验外层 sparse 容器（结构、块类型、长度与头部 CRC32），再分别按
+          512 B 与 4 KiB 扇区规格核验主 GPT 头与分区项表。外层包截断或校验失败时只说明原因，不给扇区结论。
+        </p>
       </div>
 
       <div class="upload-grid">
         <div class="dropzone" id="dropzone" tabindex="0" role="button"
-             aria-label="选择或拖入 sparse 更新包">
+             aria-label="选择或拖入 sparse 烧录包">
           <input type="file" id="fileInput" accept=".sparse,.img,.bin,application/octet-stream" hidden />
           <div class="dz-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -48,7 +52,7 @@
             </svg>
           </div>
           <p class="dz-title">点击选择文件，或将 <strong>.sparse / .img</strong> 包拖到此处</p>
-          <p class="dz-hint">仅接受 Android sparse v1.0，块类型限 RAW、FILL、DONT_CARE；建议上传带正确 image_checksum 的包</p>
+          <p class="dz-hint">Android sparse v1.0；块类型支持 RAW / FILL / DONT_CARE / CRC32。支持带头部 CRC32 的大逻辑镜像包。</p>
           <div class="selected-file" id="selectedFile" hidden>
             <span class="file-icon" aria-hidden="true">📦</span>
             <div class="file-meta">
@@ -59,34 +63,32 @@
           </div>
         </div>
 
-        <div class="limit-panel">
-          <label class="field-label" for="limitInput">单卷字节上限（烧录器单次传输上限）</label>
-          <div class="limit-input-wrap">
-            <input type="number" id="limitInput" min="1" step="1" inputmode="numeric"
-                   placeholder="例如 65536" autocomplete="off" />
-            <span class="limit-unit">字节</span>
-          </div>
-          <p class="limit-hint" id="limitHint">输入纯字节数；也支持 64K / 1M 这类写法（接口兼容）。</p>
-          <div class="preset-row" id="presetRow">
-            <button type="button" class="chip" data-limit="4096">4 KiB</button>
-            <button type="button" class="chip" data-limit="65536">64 KiB</button>
-            <button type="button" class="chip" data-limit="262144">256 KiB</button>
-            <button type="button" class="chip" data-limit="1048576">1 MiB</button>
-            <button type="button" class="chip" data-limit="4194304">4 MiB</button>
-          </div>
-
+        <div class="side-panel">
           <button type="button" class="btn btn-primary btn-block" id="analyzeBtn" disabled>
-            <span class="btn-label">上传并分卷</span>
+            <span class="btn-label">上传并核验扇区规格</span>
             <span class="btn-spinner" id="analyzeSpinner" hidden></span>
           </button>
 
           <div class="sample-box">
             <div class="sample-title">没有现成的包？</div>
-            <p class="sample-desc">页面内置一份覆盖三种块类型、带正确 CRC32 的样包（7 个 4096 块，约 8.1 KiB），可直接试分卷。</p>
+            <p class="sample-desc">
+              内置样包逻辑镜像 512 MiB、sparse 包约 24 KiB：GPT 按 4 KiB 扇区规范写入，
+              512 B 规格下签名不符。可直接下载或一键核验。
+            </p>
             <div class="sample-actions">
-              <a class="btn btn-ghost" href="/api/sample" download="sample-android-sparse-v1.sparse">⬇ 下载样包</a>
-              <button type="button" class="btn btn-secondary" id="trySampleBtn">⚡ 用样包试分卷（上限 5000 B）</button>
+              <a class="btn btn-ghost" href="/api/sample" download="sample-gpt-4k-sparse-v1.sparse">⬇ 下载样包</a>
+              <button type="button" class="btn btn-secondary" id="trySampleBtn">⚡ 用样包试核验</button>
             </div>
+          </div>
+
+          <div class="note-box">
+            <h3>判定口径</h3>
+            <ul>
+              <li>每种规格分别独立检查主 GPT 头部、分区项表及各自 CRC32。</li>
+              <li><strong>DONT_CARE</strong> 造成校验所需字节缺失 → <strong>无法核实</strong>，不据此判无效。</li>
+              <li>分区项表最多支持 128 项、每项 128 字节；超出则不判无效。</li>
+              <li>仅“一规格有效、另一规格确认无效”时推荐扇区规格。</li>
+            </ul>
           </div>
         </div>
       </div>
@@ -94,73 +96,80 @@
       <div class="alert alert-error" id="errorBox" role="alert" hidden>
         <div class="alert-icon" aria-hidden="true">⚠</div>
         <div class="alert-body">
-          <div class="alert-title" id="errorTitle">分卷失败</div>
+          <div class="alert-title" id="errorTitle">核验失败</div>
           <div class="alert-message" id="errorMessage"></div>
           <pre class="alert-detail" id="errorDetail" hidden></pre>
         </div>
       </div>
     </section>
 
-    <!-- 第二步：分卷结果 -->
+    <!-- 第二步：结果 -->
     <section class="card" id="resultCard" hidden>
       <div class="card-head">
-        <h2><span class="step-no">2</span>分卷结果与逐卷下载</h2>
-        <p class="card-desc">每一卷都是独立合法的 sparse v1.0 文件，逻辑长度与原包一致；每个原始块只归入一卷，块地址与字节保持不变，其他位置以 DONT_CARE 跳过。</p>
+        <h2><span class="step-no">2</span>扇区规格核验结果</h2>
+        <p class="card-desc" id="verdictText"></p>
+      </div>
+
+      <div class="verdict-banner" id="verdictBanner">
+        <span class="verdict-icon" id="verdictIcon" aria-hidden="true">✓</span>
+        <div>
+          <div class="verdict-title" id="verdictTitle"></div>
+          <div class="verdict-sub" id="verdictSub"></div>
+        </div>
       </div>
 
       <div class="summary-grid" id="summaryGrid"></div>
 
-      <div class="result-toolbar">
-        <div class="result-title">
-          卷列表 <span class="count-pill" id="volumeCount">0</span>
-        </div>
-        <div class="result-actions">
-          <a class="btn btn-secondary" id="downloadAllBtn" href="#" download="volumes.zip">⬇ 下载全部（ZIP）</a>
-          <button type="button" class="btn btn-ghost" id="newBatchBtn">＋ 处理新包</button>
-        </div>
-      </div>
+      <div class="sector-grid" id="sectorGrid"></div>
 
-      <div class="table-wrap">
-        <table class="volume-table">
-          <thead>
-            <tr>
-              <th class="col-idx">卷</th>
-              <th class="col-name">文件名</th>
-              <th class="col-size">完整文件大小</th>
-              <th class="col-bar">占上限</th>
-              <th class="col-range">保留的原始块地址</th>
-              <th class="col-chunks">块数</th>
-              <th class="col-actions">下载 / 重下</th>
-            </tr>
-          </thead>
-          <tbody id="volumeTbody"></tbody>
-        </table>
-      </div>
-
-      <p class="foot-note" id="storageNote"></p>
+      <section id="partitionSection" hidden>
+        <div class="result-toolbar">
+          <div class="result-title">
+            分区列表 <span class="count-pill" id="partitionCount">0</span>
+          </div>
+          <div class="result-actions">
+            <a class="btn btn-secondary btn-sm" id="downloadSourceBtn" href="#" download>⬇ 下载原包</a>
+            <button type="button" class="btn btn-ghost btn-sm" id="deleteBatchBtn">清理本批文件</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="newBatchBtn">＋ 处理新包</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="partition-table">
+            <thead>
+              <tr>
+                <th class="col-idx">#</th>
+                <th>分区名</th>
+                <th>LBA 范围</th>
+                <th>字节范围 [起始, 结束)</th>
+                <th>大小</th>
+              </tr>
+            </thead>
+            <tbody id="partitionTbody"></tbody>
+          </table>
+        </div>
+        <p class="foot-note" id="storageNote"></p>
+      </section>
     </section>
 
-    <!-- 规则说明 -->
+    <!-- 规则 -->
     <section class="card info-card">
-      <div class="card-head">
-        <h2>分卷与校验规则</h2>
-      </div>
+      <div class="card-head"><h2>核验规则</h2></div>
       <div class="info-grid">
         <div class="info-item">
-          <h3>CRC32 校验</h3>
-          <p>读取 sparse 头 <code>image_checksum</code>，对解稀疏后的完整逻辑镜像计算标准 CRC32（DONT_CARE 按 0、FILL 按 4 字节模式展开）。魔数、版本、头长、块大小、块类型、块长、总数与末尾字节全部校验；任一不符即报明原因并整批拒绝。</p>
+          <h3>主 GPT 头部</h3>
+          <p>按 512 B / 4 KiB 各取 LBA 1（偏移 = 扇区大小）的 92 字节头：检查签名 <code>EFI PART</code>、<code>current_lba=1</code>、头部长度合法，并将头部 CRC32 字段清零后重算 CRC32 与记录值比对。</p>
         </div>
         <div class="info-item">
-          <h3>保地址切分</h3>
-          <p>原始块按顺序连续分组，每组一卷。卷内先放地址对齐所需的 DONT_CARE 补齐块，再原样写入本组 RAW/FILL/DONT_CARE 块，卷尾同样补齐到原包 <code>total_blocks</code>。因此每卷头部逻辑长度等于原包，数据块落在原地址。</p>
+          <h3>分区项表</h3>
+          <p>从头部读取分区项表所在 LBA、项数与项大小（支持最多 128 项、每项 128 字节 = 16 KiB），读取整表计算 CRC32，与头部记录的数组 CRC32 比对。</p>
         </div>
         <div class="info-item">
-          <h3>上限与落盘约束</h3>
-          <p>规划保证每卷完整字节数 ≤ 填入上限；上限小到连单个块（含卷头与对齐头）都放不下时返回 <code>limit_too_small</code> 并给出最小可行上限。服务端只保存上传包本身，卷文件按需渲染下发、不落盘，本批额外落盘字节数为 0，同样满足上限约束。</p>
+          <h3>无法核实 ≠ 无效</h3>
+          <p>sparse 的 <code>DONT_CARE</code> 区间表示这些字节未随包分发。若校验所需字节落在其中，该规格标为“无法核实”；只有读到明确不符的证据（签名/字段/长度/CRC）才判“无效”。</p>
         </div>
         <div class="info-item">
-          <h3>断线补发</h3>
-          <p>每卷提供独立下载地址，可反复下载，重复下载得到字节完全一致的同一卷；掉线后只需在列表中对对应卷点击“重新下载”补发即可，无需重新上传整包。</p>
+          <h3>结论与落盘</h3>
+          <p>只有一种规格有效、另一种确认无效才推荐扇区规格并列出分区名与字节范围；两种都有效提示歧义；外层包截断或 CRC 失败只说明原因。核验不展开逻辑镜像、不写临时文件，峰值内存受控。</p>
         </div>
       </div>
     </section>
@@ -168,7 +177,7 @@
 
   <footer class="site-footer">
     <div class="container">
-      <span>Android sparse v1.0 分卷返修工具 · 标准库实现 · Docker Compose 启动</span>
+      <span>Android sparse v1.0 · GPT 扇区规格核验 · 标准库实现 · Docker Compose 启动</span>
       <span class="footer-meta" id="footerMeta"></span>
     </div>
   </footer>

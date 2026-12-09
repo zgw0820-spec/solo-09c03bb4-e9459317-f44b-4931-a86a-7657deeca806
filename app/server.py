@@ -1,35 +1,38 @@
-"""零依赖 HTTP 服务：上传校验、分卷规划、逐卷下载/重下、样包。
+"""零第三方依赖的网页服务：上传 sparse 包、双规格 GPT 核验、临时下载。
 
 启动：
-    python3 -m app.server            （在仓库根目录）
-    或 docker compose up --build
+    python3 -m app.server          （仓库根目录，数据目录 ./data）
+    docker compose up --build
 
-设计要点（对应任务约束）：
-  * 上传包原样落盘到 <DATA_DIR>/batches/<bid>/source.sparse —— 这是“上传包”本身，
-    不计入“上传包之外为本批额外落盘的文件”。
-  * 分卷只在内存中按规划确定性渲染并通过 HTTP 流式下发，服务器不为批次写任何
-    卷文件或临时文件，因此每批额外落盘字节数恒为 0，天然满足“额外落盘合计
-    受同一上限约束”。重复下载只是再次渲染同一规划，字节完全一致。
-  * 任何解析/CRC/分卷错误都在创建批次之前返回，失败批次不落记录、无下载入口。
+磁盘与内存约束：
+  * 上传包仅保存一次到 <DATA_DIR>/uploads/<id>/source.sparse；核验过程中
+    不写任何临时文件、不展开逻辑镜像、不生成解稀疏副本。
+  * 分析时只读取少量字节（≤1 个扇区的头部 + ≤16 KiB 分区项表），
+    支持的稀疏包 < 1 MiB、逻辑镜像 512 MiB 时，进程 RSS 增量远小于 64 MiB。
+  * 上传包保留用于“下载原包”，页面显示“清理本批文件”后可删除。
+
+核验在内存中按需读取，不写任何临时文件；上传包保留在磁盘上，
+页面可显式“清理本批文件”。
 """
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import re
 import secrets
 import threading
 import time
-import zipfile
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
-try:  # 既支持 `python -m app.server`，也支持直接 `python app/server.py`
+try:
+    from . import gpt as gpt_mod
     from . import sparse as sp
-except ImportError:  # pragma: no cover
+except ImportError:  # pragma: no cover - 允许直接 python app/server.py
+    import gpt as gpt_mod  # type: ignore
     import sparse as sp  # type: ignore
 
 
@@ -50,97 +53,54 @@ STATIC_FILES = {
     "/favicon.ico": (None, None),
 }
 
-_batches_lock = threading.Lock()
+_lock = threading.Lock()
 BATCHES: dict[str, "Batch"] = {}
+SAMPLE_CACHE: bytes | None = None
 
 
 class Batch:
+    """一次核验作业：内存中保留上传包字节，磁盘上保存同一份上传包。"""
+
     def __init__(self, bid: str, source_name: str, source_path: Path,
-                 data: bytes, img: sp.SparseImage, limit: int,
-                 plans: list[sp.VolumePlan]):
+                 data: bytes, img: sp.SparseImage, result: dict):
         self.id = bid
         self.source_name = source_name
         self.source_path = source_path
         self.data = data
         self.img = img
-        self.limit = limit
-        self.plans = plans
+        self.result = result
         self.created_at = time.time()
-        self.volume_cache: dict[int, bytes] = {}
-
-    def volume_bytes(self, idx: int) -> bytes:
-        cached = self.volume_cache.get(idx)
-        if cached is None:
-            cached = sp.render_volume(self.img, self.plans[idx])
-            self.volume_cache[idx] = cached
-        return cached
+        self.deleted = False
 
     def to_json(self) -> dict:
-        img = self.img
-        volumes = []
-        for p in self.plans:
-            fname = sp.volume_filename(self.source_name, p.index)
-            type_counts = {"RAW": 0, "FILL": 0, "DONT_CARE": 0}
-            if p.first_chunk >= 0:
-                for k in range(p.first_chunk, p.last_chunk + 1):
-                    type_counts[sp.chunk_type_name(img.chunks[k].ctype)] += 1
-            volumes.append({
-                "index": p.index,
-                "filename": fname,
-                "size": p.size,
-                "size_human": sp.human_bytes(p.size),
-                "fits_limit": p.size <= self.limit,
-                "emitted_chunk_count": p.emitted_chunk_count,
-                "source_chunk_count": p.source_chunk_count,
-                "type_counts": type_counts,
-                "lead_gap_blocks": p.lead_gap_blocks,
-                "trail_gap_blocks": p.trail_gap_blocks,
-                "assigned_block_start": (
-                    img.chunks[p.first_chunk].block_start
-                    if p.first_chunk >= 0 else 0),
-                "assigned_block_end": (
-                    img.chunks[p.last_chunk].block_start
-                    + img.chunks[p.last_chunk].block_count
-                    if p.first_chunk >= 0 else 0),
-                "logical_size": img.logical_size,
-                "download_url": f"/api/batches/{self.id}/volumes/{p.index}/download",
-            })
         return {
             "batch_id": self.id,
             "source_name": self.source_name,
             "source_size": len(self.data),
             "source_size_human": sp.human_bytes(len(self.data)),
-            "sha256": img.sha256,
-            "limit_bytes": self.limit,
-            "limit_human": sp.human_bytes(self.limit),
             "created_at": self.created_at,
+            "source_sha256": self.img.sha256,
             "storage": {
-                "source_file": str(self.source_path.relative_to(ROOT))
-                if self.source_path.is_relative_to(ROOT) else self.source_path.name,
-                "source_bytes": len(self.data),
+                "source_bytes": 0 if self.deleted else len(self.data),
+                "deleted": self.deleted,
                 "extra_files": [],
                 "extra_disk_bytes": 0,
-                "extra_disk_limit_bytes": self.limit,
-                "extra_within_limit": 0 <= self.limit,
+                "note": "核验期间除上传包外不落任何文件（无逻辑镜像、无临时文件）。",
             },
-            "sparse": {
-                "magic": f"0x{img.magic:08X}",
-                "version": f"{img.major}.{img.minor}",
-                "file_header_size": img.file_hdr_sz,
-                "chunk_header_size": img.chunk_hdr_sz,
-                "block_size": img.block_size,
-                "block_size_human": sp.human_bytes(img.block_size),
-                "total_blocks": img.total_blocks,
-                "logical_size": img.logical_size,
-                "logical_size_human": sp.human_bytes(img.logical_size),
-                "total_chunks": img.total_chunks,
-                "image_checksum": f"0x{img.image_checksum:08X}",
-                "crc32_scheme": img.checksum_scheme,
-                "checksum_valid": True,
-            },
-            "volume_count": len(volumes),
-            "volumes": volumes,
+            "outer": sp.outer_summary(self.img),
+            **self.result,
         }
+
+
+def _make_dirs() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _build_sample() -> bytes:
+    global SAMPLE_CACHE
+    if SAMPLE_CACHE is None:
+        SAMPLE_CACHE = sp.build_sample()
+    return SAMPLE_CACHE
 
 
 # ---------------------------------------------------------------------------
@@ -156,9 +116,8 @@ def parse_multipart(body: bytes, content_type: str) -> dict[str, tuple[str, byte
     marker = b"--" + boundary
     fields: dict[str, tuple[str, bytes]] = {}
 
-    segments = body.split(marker)
-    for seg in segments[1:]:
-        if seg.startswith(b"--"):  # 结束标记 --boundary--
+    for seg in body.split(marker)[1:]:
+        if seg.startswith(b"--"):
             break
         if seg.startswith(b"\r\n"):
             seg = seg[2:]
@@ -169,7 +128,6 @@ def parse_multipart(body: bytes, content_type: str) -> dict[str, tuple[str, byte
         content = seg[header_end + 4:]
         if content.endswith(b"\r\n"):
             content = content[:-2]
-
         name_m = re.search(r'name="([^"]*)"', header_blob)
         if not name_m:
             continue
@@ -182,14 +140,27 @@ def parse_multipart(body: bytes, content_type: str) -> dict[str, tuple[str, byte
 
 
 # ---------------------------------------------------------------------------
+# 核验
+# ---------------------------------------------------------------------------
+
+def analyze_bytes(data: bytes, source_name: str) -> tuple[sp.SparseImage, dict]:
+    """解析外层包并按两种扇区规格核验；外层问题抛 SparseError。"""
+    img = sp.parse_sparse(data, MAX_LOGICAL_BYTES)
+    result = gpt_mod.analyze(img)
+    result["outer"] = sp.outer_summary(img)
+    result["source"] = {"name": source_name, "size": len(data),
+                        "size_human": sp.human_bytes(len(data))}
+    return img, result
+
+
+# ---------------------------------------------------------------------------
 # HTTP Handler
 # ---------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "SparseSplitter/1.0"
-    protocol_version = "HTTP/1.1"  # 所有响应都显式带 Content-Length，可安全 keep-alive
+    server_version = "SparseGptInspector/1.0"
+    protocol_version = "HTTP/1.1"
 
-    # 安静一点的日志仍保留到 stdout，便于 docker logs 排查
     def log_message(self, fmt: str, *args) -> None:
         try:
             print(f"[{self.log_date_time_string()}] {self.address_string()} {fmt % args}",
@@ -204,30 +175,25 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
 
     def _send_error(self, err: sp.SparseError) -> None:
         self._send_json(err.status, {
-            "error": {
-                "code": err.code,
-                "message": err.message,
-                "detail": err.detail,
-            }
+            "error": {"code": err.code, "message": err.message, "detail": err.detail}
         })
 
     def _send_bytes(self, status: int, data: bytes, content_type: str,
-                    extra_headers: list[tuple[str, str]] | None = None) -> None:
+                    extra_headers: list[tuple[str, str]] | None = None,
+                    head_only: bool = False) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         for k, v in (extra_headers or []):
             self.send_header(k, v)
         self.end_headers()
-        if self.command != "HEAD":
+        if self.command != "HEAD" and not head_only:
             self.wfile.write(data)
 
     def _read_body(self) -> bytes:
@@ -237,13 +203,11 @@ class Handler(BaseHTTPRequestHandler):
             raise sp.SparseError("bad_request", "Content-Length 非法。")
         if length < 0:
             raise sp.SparseError("bad_request", "Content-Length 非法。")
-        # multipart 有边界开销，放宽 1 MiB
         if length > MAX_UPLOAD_BYTES + 1024 * 1024:
             raise sp.SparseError(
                 "upload_too_large",
                 f"上传体 {length} 字节超过服务端上限 {MAX_UPLOAD_BYTES} 字节。",
-                status=413,
-            )
+                status=413, detail={"limit_bytes": MAX_UPLOAD_BYTES})
         if length == 0:
             return b""
         chunks = []
@@ -256,12 +220,20 @@ class Handler(BaseHTTPRequestHandler):
             remaining -= len(chunk)
         return b"".join(chunks)
 
+    def _get_batch(self, bid: str) -> Batch | None:
+        with _lock:
+            return BATCHES.get(bid)
+
+    def _not_found_batch(self) -> None:
+        self._send_json(404, {"error": {"code": "batch_not_found",
+                                        "message": "批次不存在或服务已重启，请重新上传。"}})
+
     # ---- 路由 ----
-    def do_OPTIONS(self) -> None:  # pragma: no cover - 同源页面用不到，留作跨域友好
+    def do_OPTIONS(self) -> None:
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Limit-Bytes, X-Filename")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
     def do_HEAD(self) -> None:
@@ -271,7 +243,6 @@ class Handler(BaseHTTPRequestHandler):
         try:
             parsed = urlparse(self.path)
             path = parsed.path
-            query = parse_qs(parsed.query)
 
             if path in STATIC_FILES:
                 self._serve_static(path)
@@ -279,182 +250,175 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 self._send_json(200, {
                     "ok": True,
-                    "service": "android-sparse-volume-splitter",
+                    "service": "sparse-gpt-sector-inspector",
                     "version": "1.0.0",
-                    "block_types": ["RAW", "FILL", "DONT_CARE"],
+                    "sector_sizes": list(gpt_mod.SECTOR_SIZES),
                     "max_upload_bytes": MAX_UPLOAD_BYTES,
                     "max_logical_bytes": MAX_LOGICAL_BYTES,
                     "batch_count": len(BATCHES),
                 })
                 return
             if path == "/api/sample":
-                data = sp.build_sample()
-                fname = "sample-android-sparse-v1.sparse"
+                data = _build_sample()
+                fname = sp.SAMPLE_FILENAME
                 self._send_bytes(200, data, "application/octet-stream", [
                     ("Content-Disposition",
                      f'attachment; filename="{fname}"; filename*=UTF-8\'\'{quote(fname)}'),
-                    ("X-Sample-Limit", str(sp.SAMPLE_LIMIT)),
                     ("Cache-Control", "no-store"),
                 ])
                 return
             if path == "/api/sample/meta":
-                data = sp.build_sample()
-                img = sp.parse_sparse(data, MAX_LOGICAL_BYTES)
-                plans = sp.plan_volumes(img, sp.SAMPLE_LIMIT)
+                data = _build_sample()
+                img, result = analyze_bytes(data, sp.SAMPLE_FILENAME)
                 self._send_json(200, {
-                    "filename": "sample-android-sparse-v1.sparse",
+                    "ok": True,
+                    "filename": sp.SAMPLE_FILENAME,
                     "size": len(data),
-                    "size_human": sp.human_bytes(len(data)),
-                    "suggested_limit_bytes": sp.SAMPLE_LIMIT,
-                    "volume_count_at_suggested_limit": len(plans),
-                    "volumes": [{"index": p.index, "size": p.size} for p in plans],
-                    "sparse": {
-                        "block_size": img.block_size,
-                        "total_blocks": img.total_blocks,
-                        "logical_size": img.logical_size,
-                        "total_chunks": img.total_chunks,
-                        "image_checksum": f"0x{img.image_checksum:08X}",
-                    },
+                    **result,
                 })
                 return
 
             m = re.fullmatch(r"/api/batches/([A-Za-z0-9_-]+)", path)
             if m:
-                batch = BATCHES.get(m.group(1))
+                batch = self._get_batch(m.group(1))
                 if batch is None:
-                    self._send_json(404, {"error": {"code": "batch_not_found",
-                                                    "message": "批次不存在或服务已重启，"
-                                                               "请重新上传分卷。"}})
+                    self._not_found_batch()
                     return
                 self._send_json(200, batch.to_json())
                 return
 
-            m = re.fullmatch(r"/api/batches/([A-Za-z0-9_-]+)/volumes/(\d+)/download", path)
+            m = re.fullmatch(
+                r"/api/batches/([A-Za-z0-9_-]+)/download/(source|original)", path)
             if m:
-                self._serve_volume(m.group(1), int(m.group(2)))
-                return
-
-            m = re.fullmatch(r"/api/batches/([A-Za-z0-9_-]+)/zip", path)
-            if m:
-                self._serve_zip(m.group(1))
+                batch = self._get_batch(m.group(1))
+                if batch is None or batch.deleted:
+                    self._not_found_batch()
+                    return
+                fname = batch.source_name or "source.sparse"
+                self._send_bytes(200, batch.data, "application/octet-stream", [
+                    ("Content-Disposition",
+                     f'attachment; filename="{Path(fname).name}"; '
+                     f"filename*=UTF-8''{quote(Path(fname).name)}"),
+                    ("Cache-Control", "no-store"),
+                ])
                 return
 
             if path == "/api/batches":
-                with _batches_lock:
-                    self._send_json(200, {"batches": [
-                        {"batch_id": b.id, "source_name": b.source_name,
-                         "limit_bytes": b.limit, "volume_count": len(b.plans),
-                         "created_at": b.created_at}
-                        for b in sorted(BATCHES.values(), key=lambda x: x.created_at,
-                                        reverse=True)
-                    ]})
+                with _lock:
+                    items = [{"batch_id": b.id, "source_name": b.source_name,
+                              "source_size": len(b.data),
+                              "verdict": b.result.get("verdict"),
+                              "created_at": b.created_at, "deleted": b.deleted}
+                             for b in sorted(BATCHES.values(),
+                                             key=lambda x: x.created_at, reverse=True)]
+                self._send_json(200, {"batches": items})
                 return
 
             self._send_json(404, {"error": {"code": "not_found",
-                                             "message": f"路径 {path} 不存在。"}})
+                                            "message": f"路径 {path} 不存在。"}})
         except sp.SparseError as e:
             self._send_error(e)
         except BrokenPipeError:
             pass
-        except Exception as e:  # noqa: BLE001 - 兜底，避免连接挂起
-            try:
-                self._send_json(500, {"error": {"code": "internal_error",
-                                                "message": f"服务内部错误：{e}"}})
-            except Exception:
-                pass
+        except Exception as e:  # noqa: BLE001
+            self._internal_error(e)
 
     def do_POST(self) -> None:
         try:
             parsed = urlparse(self.path)
-            if parsed.path != "/api/batches":
+            path = parsed.path
+            if path != "/api/batches":
                 self._send_json(404, {"error": {"code": "not_found",
-                                                "message": f"路径 {parsed.path} 不存在。"}})
+                                                "message": f"路径 {path} 不存在。"}})
                 return
-            query = parse_qs(parsed.query)
             body = self._read_body()
             ct = self.headers.get("Content-Type", "")
-
-            file_bytes: bytes | None = None
-            source_name = "upload.sparse"
-            limit_raw: str | None = None
 
             if ct.lower().startswith("multipart/form-data"):
                 fields = parse_multipart(body, ct)
                 file_part = fields.get("file")
                 if file_part is None:
-                    # 兼容评测端使用 package/sparse/image/upload 等字段名
                     for _name, part in fields.items():
-                        if part[0]:  # 带 filename 的文件部分
+                        if part[0]:
                             file_part = part
                             break
                 if file_part is None:
                     raise sp.SparseError(
                         "missing_file",
                         "表单中没有上传文件字段（需要名为 file 的文件字段）。",
-                        detail={"field": "file"},
-                    )
-                filename, file_bytes = file_part
-                if filename:
-                    source_name = Path(filename).name
-                for lk in ("limit", "limit_bytes", "max_bytes", "size_limit",
-                           "max_size", "volume_limit"):
-                    if lk in fields:
-                        limit_raw = fields[lk][1].decode("utf-8", errors="replace").strip()
-                        break
-            elif ct.lower().startswith("application/x-www-form-urlencoded"):
-                form = parse_qs(body.decode("utf-8", errors="replace"))
-                limit_raw = (form.get("limit") or [None])[0]
-                raise sp.SparseError(
-                    "unsupported_content_type",
-                    "表单上传请使用 multipart/form-data 并携带 file 文件字段。",
-                )
+                        detail={"field": "file"})
+                filename, data = file_part
+                source_name = Path(unquote(filename)).name if filename else "upload.sparse"
             else:
-                # 原始字节流：application/octet-stream 等，limit 走 query 或头
-                file_bytes = body
-                limit_raw = (query.get("limit") or [None])[0]
-                if limit_raw is None:
-                    limit_raw = self.headers.get("X-Limit-Bytes")
-                xfn = self.headers.get("X-Filename")
-                if xfn:
-                    source_name = Path(xfn).name
+                data = body
+                source_name = Path(unquote(
+                    self.headers.get("X-Filename") or "upload.sparse")).name
+                if not source_name:
+                    source_name = "upload.sparse"
 
-            if limit_raw is None:
-                limit_raw = (query.get("limit") or [None])[0]
-            limit = sp.parse_limit(limit_raw)
-
-            if not file_bytes:
+            if not data:
                 raise sp.SparseError("empty_file", "上传文件为空（0 字节）。")
 
-            self._create_batch(file_bytes, source_name, limit)
+            self._create_batch(data, source_name)
         except sp.SparseError as e:
             self._send_error(e)
         except BrokenPipeError:
             pass
         except Exception as e:  # noqa: BLE001
+            self._internal_error(e)
+
+    def do_DELETE(self) -> None:
+        try:
+            m = re.fullmatch(r"/api/batches/([A-Za-z0-9_-]+)", urlparse(self.path).path)
+            if not m:
+                self._send_json(404, {"error": {"code": "not_found",
+                                                "message": "路径不存在。"}})
+                return
+            bid = m.group(1)
+            with _lock:
+                batch = BATCHES.get(bid)
+            if batch is None:
+                self._not_found_batch()
+                return
             try:
-                self._send_json(500, {"error": {"code": "internal_error",
-                                                "message": f"服务内部错误：{e}"}})
-            except Exception:
+                batch.source_path.unlink(missing_ok=True)
+                batch.source_path.parent.rmdir()
+            except OSError:
                 pass
+            batch.deleted = True
+            with _lock:
+                BATCHES.pop(bid, None)
+            self._send_json(200, {"ok": True, "batch_id": bid, "deleted": True})
+        except BrokenPipeError:
+            pass
+        except Exception as e:  # noqa: BLE001
+            self._internal_error(e)
+
+    def _internal_error(self, e: Exception) -> None:
+        try:
+            print("internal error:\n" + traceback.format_exc(), flush=True)
+            self._send_json(500, {"error": {"code": "internal_error",
+                                            "message": f"服务内部错误：{e}"}})
+        except Exception:
+            pass
 
     # ---- 业务动作 ----
-    def _create_batch(self, data: bytes, source_name: str, limit: int) -> None:
-        # 先完整解析+校验+规划，全部成功后才落盘、登记 —— 失败整批无下载。
-        img = sp.parse_sparse(data, MAX_LOGICAL_BYTES)
-        plans = sp.plan_volumes(img, limit)
+    def _create_batch(self, data: bytes, source_name: str) -> None:
+        # 先核验后落盘：外层包有任何问题都不创建批次、不留文件。
+        img, result = analyze_bytes(data, source_name)
 
         bid = secrets.token_hex(8)
-        batch_dir = DATA_DIR / "batches" / bid
+        _make_dirs()
+        batch_dir = DATA_DIR / "uploads" / bid
         batch_dir.mkdir(parents=True, exist_ok=True)
         source_path = batch_dir / "source.sparse"
-        source_path.write_bytes(data)  # 仅写入“上传包”本身；不写任何卷/临时文件
+        source_path.write_bytes(data)
 
-        batch = Batch(bid, source_name or "upload.sparse", source_path,
-                      data, img, limit, plans)
-        with _batches_lock:
+        batch = Batch(bid, source_name, source_path, data, img, result)
+        with _lock:
             BATCHES[bid] = batch
-        print(f"[batch {bid}] {source_name} {len(data)}B limit={limit} "
-              f"volumes={len(plans)} crc={img.checksum_scheme}", flush=True)
+        print(f"[batch {bid}] {source_name} {len(data)}B verdict={result['verdict']}",
+              flush=True)
         self._send_json(200, batch.to_json())
 
     def _serve_static(self, path: str) -> None:
@@ -470,66 +434,13 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": {"code": "missing_static",
                                             "message": f"静态资源 {rel} 缺失。"}})
             return
-        self._send_bytes(200, data, ctype, [
-            ("Cache-Control", "no-cache"),
-        ])
-
-    def _serve_volume(self, bid: str, idx: int) -> None:
-        with _batches_lock:
-            batch = BATCHES.get(bid)
-        if batch is None:
-            self._send_json(404, {"error": {"code": "batch_not_found",
-                                            "message": "批次不存在或服务已重启，请重新上传。"}})
-            return
-        if idx < 0 or idx >= len(batch.plans):
-            self._send_json(404, {"error": {"code": "volume_not_found",
-                                            "message": f"卷序号 {idx} 不存在（本批共 "
-                                                        f"{len(batch.plans)} 卷）。"}})
-            return
-        data = batch.volume_bytes(idx)
-        plan = batch.plans[idx]
-        fname = sp.volume_filename(batch.source_name, idx)
-        crc32_in_header = int.from_bytes(data[24:28], "little")
-        self._send_bytes(200, data, "application/octet-stream", [
-            ("Content-Disposition",
-             f'attachment; filename="{fname}"; filename*=UTF-8\'\'{quote(fname)}'),
-            ("X-Batch-Id", batch.id),
-            ("X-Volume-Index", str(idx)),
-            ("X-Volume-Count", str(len(batch.plans))),
-            ("X-Volume-Size", str(len(data))),
-            ("X-Volume-Crc32", f"0x{crc32_in_header:08X}"),
-            ("X-Logical-Size", str(batch.img.logical_size)),
-            ("Cache-Control", "no-store"),
-        ])
-        print(f"[download] batch={bid} vol={idx} file={fname} bytes={len(data)}",
-              flush=True)
-
-    def _serve_zip(self, bid: str) -> None:
-        with _batches_lock:
-            batch = BATCHES.get(bid)
-        if batch is None:
-            self._send_json(404, {"error": {"code": "batch_not_found",
-                                            "message": "批次不存在或服务已重启，请重新上传。"}})
-            return
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
-            for p in batch.plans:
-                zf.writestr(sp.volume_filename(batch.source_name, p.index),
-                            batch.volume_bytes(p.index))
-        data = buf.getvalue()
-        zip_name = f"{Path(batch.source_name).stem or 'sparse'}-volumes.zip"
-        self._send_bytes(200, data, "application/zip", [
-            ("Content-Disposition",
-             f'attachment; filename="volumes.zip"; filename*=UTF-8\'\'{quote(zip_name)}'),
-            ("X-Zip-Volume-Count", str(len(batch.plans))),
-            ("Cache-Control", "no-store"),
-        ])
+        self._send_bytes(200, data, ctype, [("Cache-Control", "no-cache")])
 
 
 def main() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _make_dirs()
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"Android sparse v1.0 分卷服务已启动: http://{HOST}:{PORT}", flush=True)
+    print(f"sparse GPT 扇区核验服务已启动: http://{HOST}:{PORT}", flush=True)
     print(f"  DATA_DIR={DATA_DIR}  MAX_UPLOAD_BYTES={MAX_UPLOAD_BYTES}  "
           f"MAX_LOGICAL_BYTES={MAX_LOGICAL_BYTES}", flush=True)
     try:
